@@ -12,29 +12,41 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-name: Codegen Check
+name: Android Build
 
 on:
   push:
     branches: [main]
     paths:
-      - "scripts/**"
-      - "third_party/Vulkan-Headers"
-      - "third_party/SPIRV-Headers"
-      - "third_party/vulkan-object"
-      - "crates/vrooom-vk/src/generated/**"
-      - "crates/vrooom-spirv/src/generated/**"
-      - ".github/workflows/codegen.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/**"
+      - "android/**"
+      - ".github/workflows/android-build.yml"
   pull_request:
     paths:
-      - "scripts/**"
-      - "third_party/Vulkan-Headers"
-      - "third_party/SPIRV-Headers"
-      - "third_party/vulkan-object"
-      - "crates/vrooom-vk/src/generated/**"
-      - "crates/vrooom-spirv/src/generated/**"
-      - ".github/workflows/codegen.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/**"
+      - "android/**"
+      - ".github/workflows/android-build.yml"
   workflow_dispatch:
+    inputs:
+      target:
+        description: "Android 64-bit Rust target"
+        type: choice
+        default: "aarch64-linux-android"
+        options:
+          - "aarch64-linux-android"
+          - "x86_64-linux-android"
+      api_level:
+        description: "Android NDK API level"
+        type: string
+        default: "35"
+      features:
+        description: "Optional Cargo features (comma-separated, e.g. hardened,perfetto)"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -43,74 +55,115 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  # Pin bindgen-cli to match the version used to generate crates/vrooom-vk/src/generated/sys.rs.
-  BINDGEN_VERSION: "0.72.1"
-
 jobs:
-  verify-codegen:
-    name: Verify generated bindings
-    # Pin runner OS so libclang version stays consistent across runs.
+  build-android:
+    name: Build vulkan.vrooom.so (${{ inputs.target || 'aarch64-linux-android' }})
     runs-on: ubuntu-24.04
+
+    env:
+      TARGET: ${{ inputs.target || 'aarch64-linux-android' }}
+      API_LEVEL: ${{ inputs.api_level || '35' }}
+      FEATURES: ${{ inputs.features || '' }}
 
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
 
-      - name: Initialize codegen submodules
-        run: |
-          git submodule update --init --depth 1 \
-            third_party/Vulkan-Headers \
-            third_party/SPIRV-Headers \
-            third_party/vulkan-object
-
-      - name: Install libclang and WSI headers for bindgen
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libclang-dev \
-            libxcb1-dev \
-            libx11-dev \
-            libxrandr-dev \
-            libwayland-dev
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.13"
-
-      - name: Install Python dependencies
-        run: |
-          pip install --no-cache-dir pyparsing
-          if [[ -f third_party/vulkan-object/pyproject.toml || -f third_party/vulkan-object/setup.py ]]; then
-            pip install --no-cache-dir -e ./third_party/vulkan-object
-          fi
-
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt
+          targets: ${{ env.TARGET }}
 
-      - name: Install cargo-binstall
-        uses: taiki-e/install-action@cargo-binstall
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: android-${{ env.TARGET }}-api${{ env.API_LEVEL }}
 
-      - name: Install bindgen-cli
-        run: cargo binstall --no-confirm "bindgen-cli@${BINDGEN_VERSION}"
-
-      - name: Run codegen script
-        run: bash scripts/codegen.sh
-
-      - name: Check for generated code drift
+      - name: Configure Android NDK toolchain
         run: |
-          GENERATED_PATHS=(
-            crates/vrooom-vk/src/generated
-            crates/vrooom-spirv/src/generated
-          )
-
-          if [[ -n "$(git status --porcelain -- "${GENERATED_PATHS[@]}")" ]]; then
-            echo "::error::Generated files are out of date. Run './scripts/codegen.sh' locally and commit the changes."
-            git status --short -- "${GENERATED_PATHS[@]}"
-            git diff --stat -- "${GENERATED_PATHS[@]}"
-            git diff -- "${GENERATED_PATHS[@]}"
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [[ -z "$NDK_DIR" || ! -d "$NDK_DIR" ]]; then
+            echo "::error::Android NDK not found on runner."
             exit 1
           fi
+
+          TOOLCHAIN="${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64"
+          CLANG_LINKER="${TOOLCHAIN}/bin/${TARGET}${API_LEVEL}-clang"
+          if [[ ! -x "$CLANG_LINKER" ]]; then
+            echo "::error::Missing NDK compiler ${CLANG_LINKER}."
+            ls -1 "${TOOLCHAIN}/bin/${TARGET}"*-clang || true
+            exit 1
+          fi
+
+          TARGET_UPPER="$(echo "$TARGET" | tr '[:lower:]-' '[:upper:]_')"
+          TARGET_UNDER="$(echo "$TARGET" | tr '-' '_')"
+
+          # Target-only link flags (keeps host build scripts/proc-macros unaffected).
+          TARGET_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-soname,vulkan.vrooom.so"
+          if [[ -f "${PWD}/android/vulkan.vrooom.map.txt" ]]; then
+            TARGET_RUSTFLAGS="${TARGET_RUSTFLAGS} -C link-arg=-Wl,--version-script=${PWD}/android/vulkan.vrooom.map.txt"
+          fi
+
+          {
+            echo "NDK_TOOLCHAIN=${TOOLCHAIN}"
+            echo "CARGO_TARGET_${TARGET_UPPER}_LINKER=${CLANG_LINKER}"
+            echo "CARGO_TARGET_${TARGET_UPPER}_AR=${TOOLCHAIN}/bin/llvm-ar"
+            echo "CARGO_TARGET_${TARGET_UPPER}_RUSTFLAGS=${TARGET_RUSTFLAGS}"
+            echo "CC_${TARGET_UNDER}=${CLANG_LINKER}"
+            echo "CXX_${TARGET_UNDER}=${CLANG_LINKER}++"
+            echo "AR_${TARGET_UNDER}=${TOOLCHAIN}/bin/llvm-ar"
+          } >> "$GITHUB_ENV"
+
+          echo "Using NDK: ${NDK_DIR}"
+          "${CLANG_LINKER}" --version
+
+      - name: Compile vrooom-icd for Android
+        run: |
+          EXTRA_ARGS=()
+          if [[ -n "$FEATURES" ]]; then
+            EXTRA_ARGS+=(--features "$FEATURES")
+          fi
+
+          cargo build \
+            --release \
+            --target "${TARGET}" \
+            -p vrooom-icd \
+            "${EXTRA_ARGS[@]}"
+
+      - name: Stage and strip vulkan.vrooom.so
+        run: |
+          mkdir -p dist
+          OUT_DIR="target/${TARGET}/release"
+
+          if [[ -f "${OUT_DIR}/libvulkan_vrooom.so" ]]; then
+            SRC_SO="${OUT_DIR}/libvulkan_vrooom.so"
+          elif [[ -f "${OUT_DIR}/libvrooom_icd.so" ]]; then
+            SRC_SO="${OUT_DIR}/libvrooom_icd.so"
+          else
+            echo "::error::Expected shared library not found in ${OUT_DIR}"
+            ls -la "${OUT_DIR}"
+            exit 1
+          fi
+
+          cp "${SRC_SO}" dist/vulkan.vrooom.so
+          "${NDK_TOOLCHAIN}/bin/llvm-strip" --strip-unneeded dist/vulkan.vrooom.so
+          ls -lh dist/vulkan.vrooom.so
+
+      - name: Verify Android SP-HAL ELF binary
+        run: |
+          echo "=== Dynamic dependencies & SONAME ==="
+          "${NDK_TOOLCHAIN}/bin/llvm-readelf" -d dist/vulkan.vrooom.so | grep -E 'SONAME|NEEDED'
+
+          echo "=== LOAD segment alignment (expect 0x4000 for 16KB pages) ==="
+          "${NDK_TOOLCHAIN}/bin/llvm-readelf" -lW dist/vulkan.vrooom.so | grep LOAD
+
+          echo "=== Exported HAL / ICD symbols ==="
+          "${NDK_TOOLCHAIN}/bin/llvm-nm" -D --defined-only dist/vulkan.vrooom.so | grep -E '\b(HMI|vk_icd)'
+
+      - name: Upload vulkan.vrooom.so artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: vulkan-vrooom-${{ env.TARGET }}-api${{ env.API_LEVEL }}
+          path: dist/vulkan.vrooom.so
+          if-no-files-found: error
+          retention-days: 14
