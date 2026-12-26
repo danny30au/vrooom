@@ -56,10 +56,15 @@ jobs:
           # Fetches third_party/Vulkan-Headers (and any SPIR-V header submodules).
           submodules: recursive
 
-      - name: Install libclang for bindgen
+      - name: Install libclang and WSI headers for bindgen
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libclang-dev
+          sudo apt-get install -y --no-install-recommends \
+            libclang-dev \
+            libxcb1-dev \
+            libx11-dev \
+            libxrandr-dev \
+            libwayland-dev
 
       - name: Set up Python
         uses: actions/setup-python@v7
@@ -82,7 +87,6 @@ jobs:
         run: cargo binstall --no-confirm "bindgen-cli@${BINDGEN_VERSION}"
 
       - name: Run codegen script
-        # Update the path below if your script has a different filename.
         run: bash scripts/codegen.sh
 
       - name: Check for generated code drift
