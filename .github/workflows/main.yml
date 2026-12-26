@@ -19,14 +19,18 @@ on:
     branches: [main]
     paths:
       - "scripts/**"
-      - "third_party/**"
+      - "third_party/Vulkan-Headers"
+      - "third_party/SPIRV-Headers"
+      - "third_party/vulkan-object"
       - "crates/vrooom-vk/src/generated/**"
       - "crates/vrooom-spirv/src/generated/**"
       - ".github/workflows/codegen.yml"
   pull_request:
     paths:
       - "scripts/**"
-      - "third_party/**"
+      - "third_party/Vulkan-Headers"
+      - "third_party/SPIRV-Headers"
+      - "third_party/vulkan-object"
       - "crates/vrooom-vk/src/generated/**"
       - "crates/vrooom-spirv/src/generated/**"
       - ".github/workflows/codegen.yml"
@@ -52,9 +56,13 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
-        with:
-          # Fetches third_party/Vulkan-Headers (and any SPIR-V header submodules).
-          submodules: recursive
+
+      - name: Initialize codegen submodules
+        run: |
+          git submodule update --init --depth 1 \
+            third_party/Vulkan-Headers \
+            third_party/SPIRV-Headers \
+            third_party/vulkan-object
 
       - name: Install libclang and WSI headers for bindgen
         run: |
@@ -71,9 +79,12 @@ jobs:
         with:
           python-version: "3.13"
 
-      # Uncomment if gen_vk.py or gen_spirv.py require third-party Python packages:
-      # - name: Install Python dependencies
-      #   run: pip install -r scripts/requirements.txt
+      - name: Install Python dependencies
+        run: |
+          pip install --no-cache-dir pyparsing
+          if [[ -f third_party/vulkan-object/pyproject.toml || -f third_party/vulkan-object/setup.py ]]; then
+            pip install --no-cache-dir -e ./third_party/vulkan-object
+          fi
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
