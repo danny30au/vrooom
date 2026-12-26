@@ -44,8 +44,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Pin bindgen-cli so upstream releases don't introduce unexpected sys.rs diffs.
-  BINDGEN_VERSION: "0.73.2"
+  # Pin bindgen-cli to match the version used to generate crates/vrooom-vk/src/generated/sys.rs.
+  BINDGEN_VERSION: "0.72.1"
 
 jobs:
   verify-codegen:
