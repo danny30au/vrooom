@@ -1,0 +1,101 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Codegen Check
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "scripts/**"
+      - "third_party/**"
+      - "crates/vrooom-vk/src/generated/**"
+      - "crates/vrooom-spirv/src/generated/**"
+      - ".github/workflows/codegen.yml"
+  pull_request:
+    paths:
+      - "scripts/**"
+      - "third_party/**"
+      - "crates/vrooom-vk/src/generated/**"
+      - "crates/vrooom-spirv/src/generated/**"
+      - ".github/workflows/codegen.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Pin bindgen-cli so upstream releases don't introduce unexpected sys.rs diffs.
+  BINDGEN_VERSION: "0.73.2"
+
+jobs:
+  verify-codegen:
+    name: Verify generated bindings
+    # Pin runner OS so libclang version stays consistent across runs.
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          # Fetches third_party/Vulkan-Headers (and any SPIR-V header submodules).
+          submodules: recursive
+
+      - name: Install libclang for bindgen
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libclang-dev
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      # Uncomment if gen_vk.py or gen_spirv.py require third-party Python packages:
+      # - name: Install Python dependencies
+      #   run: pip install -r scripts/requirements.txt
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Install cargo-binstall
+        uses: taiki-e/install-action@cargo-binstall
+
+      - name: Install bindgen-cli
+        run: cargo binstall --no-confirm "bindgen-cli@${BINDGEN_VERSION}"
+
+      - name: Run codegen script
+        # Update the path below if your script has a different filename.
+        run: bash scripts/codegen.sh
+
+      - name: Check for generated code drift
+        run: |
+          GENERATED_PATHS=(
+            crates/vrooom-vk/src/generated
+            crates/vrooom-spirv/src/generated
+          )
+
+          if [[ -n "$(git status --porcelain -- "${GENERATED_PATHS[@]}")" ]]; then
+            echo "::error::Generated files are out of date. Run './scripts/codegen.sh' locally and commit the changes."
+            git status --short -- "${GENERATED_PATHS[@]}"
+            git diff --stat -- "${GENERATED_PATHS[@]}"
+            git diff -- "${GENERATED_PATHS[@]}"
+            exit 1
+          fi
