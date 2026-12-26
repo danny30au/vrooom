@@ -1951,9 +1951,22 @@ unsafe fn sample_wave_compressed_impl(
         return;
     }
     let flags = r.flags;
-    crate::hist::record_wave_sample(req, crate::hist::SamplePath::WaveCompressed);
     let has_bias = (flags & SAMPLE_FLAG_BIAS) != 0;
     let uniform_lod = (flags & SAMPLE_FLAG_UNIFORM_LOD_OFFSET) != 0;
+    let n_quads = ((r.lane_count as usize).min(64)) >> 2;
+    // The compressed path picks one mip pair per quad. Check the entire wave
+    // before replacing any input coordinates with sampled colors.
+    if has_bias && !uniform_lod {
+        for q in 0..n_quads {
+            let base = q * 4;
+            if r.active_quad_mask & (1 << q) != 0
+                && r.data[3][base + 1..base + 4].iter().any(|&bias| bias != r.data[3][base])
+            {
+                return sample_wave_fallback_nonuniform(req);
+            }
+        }
+    }
+    crate::hist::record_wave_sample(req, crate::hist::SamplePath::WaveCompressed);
     let base_w = mip_dim(img.width, img.base_mip) as f32;
     let base_h = mip_dim(img.height, img.base_mip) as f32;
     let max_mip_idx = img.mip_count.max(1) - 1;
@@ -1964,27 +1977,6 @@ unsafe fn sample_wave_compressed_impl(
     let min_lin = samp.min_filter == VK_FILTER_LINEAR;
     let mip_lin = samp.mipmap_mode == VK_SAMPLER_MIPMAP_MODE_LINEAR;
 
-    let n_quads = ((r.lane_count as usize).min(64)) >> 2;
-    // Per-lane non-uniform Bias (`SAMPLE_FLAG_BIAS` without `SAMPLE_FLAG_UNIFORM_LOD_OFFSET`)
-    // can assign distinct LOD/mip levels within a 2x2 quad; check uniformity BEFORE mutating
-    // the in-place `r.data` I/O buffer and fall back cleanly when divergent.
-    if has_bias && !uniform_lod {
-        let mut qm = r.active_quad_mask;
-        for q in 0..n_quads {
-            if (qm & 1) != 0 {
-                let base = q * 4;
-                let b0 = r.data[3][base].to_bits();
-                if r.data[3][base + 1].to_bits() != b0
-                    || r.data[3][base + 2].to_bits() != b0
-                    || r.data[3][base + 3].to_bits() != b0
-                {
-                    sample_wave_fallback_nonuniform(req);
-                    return;
-                }
-            }
-            qm >>= 1;
-        }
-    }
     let mut qmask = r.active_quad_mask;
     for q in 0..n_quads {
         if (qmask & 1) != 0 {
